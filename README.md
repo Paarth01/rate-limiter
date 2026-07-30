@@ -14,7 +14,134 @@ demonstrates the standard fix (centralized state + atomic operations) and
 proves it holds under concurrency with a test that fires 50 simultaneous
 requests at a 10-token bucket and asserts exactly 10 get through.
 
-## Architecture
+## System design
+
+### Requirements
+
+**Functional**
+- Limit requests per client (API key or IP) to a configurable rate.
+- Allow short bursts up to a cap, not just a smooth average rate.
+- Return standard signaling (`429`, `Retry-After`, `X-RateLimit-*`) so
+  well-behaved clients can back off correctly.
+- Enforce the *same* limit for a client regardless of which backend
+  instance handles their request.
+
+**Non-functional**
+- Horizontally scalable: adding gateway replicas must not let clients
+  bypass the limit by chance-hitting a "fresh" instance.
+- Low added latency: the limiter sits in the hot path of every request, so
+  it needs to cost single-digit milliseconds, not tens.
+- Available: a dependency outage (Redis) should degrade gracefully rather
+  than take the whole backend down, unless explicitly configured otherwise.
+- Correct under concurrency: many simultaneous requests for the same
+  client must not overshoot the limit due to race conditions.
+
+### Capacity estimate (back-of-envelope)
+
+- Target: ~150 req/s sustained per gateway replica (measured, see Load
+  testing below), so 3 replicas ≈ 450 req/s aggregate before Nginx becomes
+  the bottleneck.
+- Each rate-limit check is one Redis round trip (~1-2ms locally, higher
+  over a real network) executing a small Lua script — O(1) work per
+  request, independent of client count.
+- Redis memory: one hash per active client (`tokens`, `last_refill`), each
+  a few dozen bytes, with a TTL so idle clients expire automatically.
+  100K concurrent clients ≈ single-digit MB — this is not memory-bound at
+  any realistic scale for one Redis node.
+- The bottleneck at scale is Redis's single-threaded command throughput
+  (~100K+ ops/sec for simple operations), which comfortably outpaces what
+  a handful of gateway replicas can generate.
+
+### High-level architecture
+
+```
+                         ┌──────────────┐
+                         │   Clients    │
+                         └──────┬───────┘
+                                │
+                         ┌──────▼───────┐
+                         │ Nginx (LB)   │  least_conn
+                         └──────┬───────┘
+              ┌─────────────────┼─────────────────┐
+              │                 │                 │
+        ┌─────▼─────┐    ┌─────▼─────┐    ┌─────▼─────┐
+        │ Gateway A │    │ Gateway B │    │ Gateway C │   stateless,
+        │ (FastAPI) │    │ (FastAPI) │    │ (FastAPI) │   identical
+        └─────┬─────┘    └─────┬─────┘    └─────┬─────┘
+              │                 │                 │
+              └─────────────────┼─────────────────┘
+                                │
+                         ┌──────▼───────┐
+                         │    Redis     │  shared token-bucket
+                         │ (Lua script) │  state, single source
+                         └──────┬───────┘  of truth for quota
+                                │
+                         ┌──────▼───────┐
+                         │  Backend API │
+                         └──────────────┘
+```
+
+### Request flow (single request, happy path)
+
+1. Client sends a request to Nginx with an `x-api-key` header (or falls
+   back to source IP).
+2. Nginx picks a gateway replica via `least_conn` and forwards the request.
+3. The gateway's middleware extracts the client identity and calls Redis
+   with the Lua script: `EVALSHA <sha> 1 ratelimit:<client> <capacity>
+   <refill_rate> <now> <cost>`.
+4. Redis atomically: refills tokens based on elapsed time since
+   `last_refill`, checks if `tokens >= cost`, decrements if so, writes the
+   new state back, and returns `(allowed, tokens_remaining)` — all inside
+   one indivisible script execution.
+5. If `allowed`, the gateway proxies the request to the backend over a
+   pooled `httpx` client and returns the response with `X-RateLimit-*`
+   headers attached.
+6. If not allowed, the gateway short-circuits with `429` + `Retry-After`
+   without ever touching the backend.
+
+### Why this design and not the alternatives
+
+| Approach | Problem it avoids | Problem it introduces |
+|---|---|---|
+| In-memory counter per replica | Simplest, zero extra infra | Each replica has its own view of quota — 3 replicas ≈ 3x the intended limit |
+| Redis GET → compute → SET (no Lua) | Shares state | Not atomic — concurrent requests can interleave between the read and the write, both seeing "quota available" |
+| Distributed lock + GET/SET | Atomic | Extra round trip for the lock itself, and lock contention adds latency under load |
+| **Redis Lua script (this project)** | Atomic in one round trip, no lock needed | Ties the limiter to Redis being reachable — mitigated by the circuit breaker + fail-open/closed policy |
+| Sliding window log | Most precise limit | O(n) memory per client (stores every request timestamp) instead of O(1) |
+
+### Failure modes and how they're handled
+
+- **Redis is slow or down:** the circuit breaker trips after N consecutive
+  failures and stops calling Redis entirely for a cooldown window, falling
+  back to a configured fail-open/fail-closed decision instead of paying a
+  connection-timeout cost on every single request. See `CircuitBreaker` in
+  `app/rate_limiter.py`.
+- **A gateway replica crashes:** stateless by design — Nginx routes around
+  it, no rate-limit state is lost because none of it lived on that
+  replica.
+- **Backend is slow or down:** the gateway's proxy call has a timeout and
+  returns `502` rather than hanging indefinitely; the rate limiter itself
+  is unaffected since it never touches the backend for rejected requests.
+- **Clock skew across replicas:** the token bucket only cares about
+  *elapsed* time (`now - last_refill`) read from Redis's own clock context
+  passed in by whichever replica made the call — small skew between
+  gateway hosts doesn't affect correctness since Redis is the single
+  source of truth for `last_refill`, not each replica's local clock.
+
+### What doesn't scale here (and the honest fix)
+
+Redis itself is currently a single point of failure and a single
+throughput ceiling — every replica funnels through one Redis node. That's
+fine at this project's scale (measured ~450 req/s aggregate, Redis capable
+of 100K+ ops/sec), but a genuinely large-scale version would need Redis
+Cluster or Sentinel for HA, and possibly sharding rate-limit keys across
+nodes by client ID hash if a single node's command throughput ever became
+the bottleneck. That's listed under Possible extensions below rather than
+implemented, since it adds real operational complexity that isn't
+justified at this scale — but it's the first thing to point out
+unprompted in an interview.
+
+
 
 ```
 Clients -> Nginx (load balancer) -> Gateway A / B / C (FastAPI, stateless)
