@@ -64,10 +64,10 @@ requests at a 10-token bucket and asserts exactly 10 get through.
                          └──────┬───────┘
               ┌─────────────────┼─────────────────┐
               │                 │                 │
-        ┌─────▼─────┐    ┌─────▼─────┐    ┌─────▼─────┐
-        │ Gateway A │    │ Gateway B │    │ Gateway C │   stateless,
-        │ (FastAPI) │    │ (FastAPI) │    │ (FastAPI) │   identical
-        └─────┬─────┘    └─────┬─────┘    └─────┬─────┘
+        ┌─────▼─────┐    ┌──────▼─────┐    ┌──────▼─────┐
+        │ Gateway A │    │  Gateway B │    │  Gateway C │   stateless,
+        │ (FastAPI) │    │  (FastAPI) │    │  (FastAPI) │   identical
+        └─────┬─────┘    └──────┬─────┘    └──────┬─────┘
               │                 │                 │
               └─────────────────┼─────────────────┘
                                 │
