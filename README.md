@@ -218,6 +218,14 @@ throughput, latency percentiles, and 429 rate.
 
 ### Real results (100 users, 20/s ramp, 6m34s, full 3-replica stack)
 
+**The full stack running (Redis, backend, 3 gateway replicas, Nginx):**
+
+![Docker Compose stack running](docs/screenshots/docker-compose-stack-running.png)
+
+**Load test configuration used:**
+
+![Locust test configuration](docs/screenshots/locust-test-config.png)
+
 | Metric | Value |
 |---|---|
 | Total requests | 56,902 |
@@ -227,6 +235,11 @@ throughput, latency percentiles, and 429 rate.
 | Median latency | 97ms |
 | p95 latency | 180ms |
 | p99 latency | 220ms |
+
+The full interactive Locust report (request timeline, response time
+distribution, per-endpoint breakdown) is saved at
+[`docs/locust-report.html`](docs/locust-report.html) — download it and
+open it in a browser to explore the raw data behind the table above.
 
 This run used a single API key across all 100 simulated users, so every
 request competed for one shared 20-token bucket (`BUCKET_CAPACITY=20`).
