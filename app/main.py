@@ -12,6 +12,14 @@ from app.rate_limiter import limiter
 
 INSTANCE_ID = os.getenv("INSTANCE_ID", "gateway")
 
+# Upstream response headers the proxy must not copy: hop-by-hop headers apply to one
+# connection only (RFC 9110 7.6.1), and content-length/content-encoding no longer match
+# once httpx has decoded the body (Starlette sets the correct length itself).
+_NOT_FORWARDED = frozenset({
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
+    "trailer", "transfer-encoding", "upgrade", "content-length", "content-encoding",
+})
+
 http_client: httpx.AsyncClient | None = None
 
 
@@ -31,16 +39,19 @@ app = FastAPI(title="Rate Limiting Gateway", lifespan=lifespan)
 
 
 def client_identity(request: Request) -> str:
-    # Prefer an API key header if present, fall back to client IP.
+    # An allowlisted API key gets its own bucket; anything else is limited by client IP.
+    # Behind Nginx, request.client.host is the real client because uvicorn applies
+    # X-Forwarded-For from trusted proxies (FORWARDED_ALLOW_IPS) and Nginx overwrites that
+    # header with $remote_addr, so a client cannot inject an address of its choosing.
     api_key = request.headers.get("x-api-key")
-    if api_key:
+    if api_key and api_key in settings.API_KEYS:
         return f"key:{api_key}"
     return f"ip:{request.client.host}"
 
 
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
-    if request.url.path in ("/health", "/metrics"):
+    if request.url.path == "/health":
         return await call_next(request)
 
     client_id = client_identity(request)
@@ -96,9 +107,17 @@ async def proxy(path: str, request: Request):
     except httpx.RequestError:
         return JSONResponse(status_code=502, content={"error": "backend_unreachable"})
 
-    return Response(
-        content=upstream.content,
-        status_code=upstream.status_code,
-        headers={"X-Served-By": INSTANCE_ID},
-        media_type=upstream.headers.get("content-type"),
+    response = Response(content=upstream.content, status_code=upstream.status_code)
+    # Headers named in Connection are hop-by-hop as well (RFC 9110 7.6.1).
+    skip = _NOT_FORWARDED | {
+        token.strip().lower()
+        for value in upstream.headers.get_list("connection")
+        for token in value.split(",")
+    }
+    # Copy the raw byte pairs: re-encoding httpx's decoded strings can fail (a UTF-8
+    # filename is not Latin-1) or change the bytes. Repeated headers stay separate.
+    response.raw_headers.extend(
+        (name, value) for name, value in upstream.headers.raw if name.decode("latin-1").lower() not in skip
     )
+    response.headers["X-Served-By"] = INSTANCE_ID
+    return response

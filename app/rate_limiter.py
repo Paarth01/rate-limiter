@@ -19,14 +19,19 @@ from app.config import settings
 # KEYS[1] = bucket key
 # ARGV[1] = capacity
 # ARGV[2] = refill_rate_per_sec
-# ARGV[3] = now (seconds, float)
-# ARGV[4] = requested tokens (usually 1)
+# ARGV[3] = requested tokens (usually 1)
+#
+# The clock comes from Redis (TIME), not from the calling gateway. If each replica
+# passed its own time.time(), a replica with a fast clock would grant extra refill and
+# a slow one would move last_refill backwards; one clock keeps every replica consistent.
+# Calling TIME before a write is allowed because Redis 7 replicates script effects.
 TOKEN_BUCKET_LUA = """
 local key = KEYS[1]
 local capacity = tonumber(ARGV[1])
 local refill_rate = tonumber(ARGV[2])
-local now = tonumber(ARGV[3])
-local requested = tonumber(ARGV[4])
+local requested = tonumber(ARGV[3])
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
 local bucket = redis.call("HMGET", key, "tokens", "last_refill")
 local tokens = tonumber(bucket[1])
@@ -71,9 +76,15 @@ class CircuitBreaker:
           entirely and short-circuit to the configured fallback until the
           cooldown elapses. This is the part that saves you from paying a
           connection-timeout penalty on every request during an outage.
-    HALF_OPEN: cooldown elapsed, let exactly one call through as a probe. If
-               it succeeds, close the circuit; if it fails, reopen and reset
-               the cooldown clock.
+    HALF_OPEN: cooldown elapsed, let exactly one call through as a probe while
+               every other caller keeps getting the fallback. If the probe
+               succeeds, close the circuit; if it fails, reopen and reset the
+               cooldown clock. A probe that never reports back (e.g. its
+               request was cancelled) expires after another cooldown, so the
+               breaker cannot get stuck.
+
+    Safe without a lock: allow_call/record_* are synchronous and run on one
+    asyncio event loop, so no two callers interleave inside them.
     """
 
     def __init__(self, failure_threshold: int, open_seconds: float):
@@ -81,6 +92,7 @@ class CircuitBreaker:
         self.open_seconds = open_seconds
         self._consecutive_failures = 0
         self._opened_at: float | None = None
+        self._probe_started_at: float | None = None
 
     def _state(self, now: float) -> str:
         if self._opened_at is None:
@@ -91,14 +103,26 @@ class CircuitBreaker:
 
     def allow_call(self, now: float) -> bool:
         """Whether a real Redis call should be attempted right now."""
-        return self._state(now) != "open"
+        state = self._state(now)
+        if state != "half_open":
+            return state == "closed"
+        probe_pending = (
+            self._probe_started_at is not None
+            and now - self._probe_started_at < self.open_seconds
+        )
+        if probe_pending:
+            return False
+        self._probe_started_at = now
+        return True
 
     def record_success(self):
         self._consecutive_failures = 0
         self._opened_at = None
+        self._probe_started_at = None
 
     def record_failure(self, now: float):
         self._consecutive_failures += 1
+        self._probe_started_at = None
         if self._consecutive_failures >= self.failure_threshold:
             self._opened_at = now
 
@@ -116,8 +140,7 @@ class TokenBucketLimiter:
         # Redis is down (or the circuit is open because it recently was).
         # FAIL_OPEN lets traffic through (protects availability); flipping
         # this to False protects the backend but takes it fully offline
-        # whenever Redis has a bad day. Document whichever you pick — this
-        # is the tradeoff interviewers will ask about.
+        # whenever Redis has a bad day.
         return RateLimitResult(
             allowed=settings.FAIL_OPEN,
             tokens_remaining=-1,
@@ -142,7 +165,7 @@ class TokenBucketLimiter:
         try:
             allowed, tokens_remaining = await self._script(
                 keys=[key],
-                args=[capacity, refill_rate, now, cost],
+                args=[capacity, refill_rate, cost],
             )
             self._breaker.record_success()
             return RateLimitResult(allowed=bool(allowed), tokens_remaining=float(tokens_remaining))

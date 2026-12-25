@@ -21,6 +21,10 @@ services:
       - BUCKET_CAPACITY=20
       - REFILL_RATE_PER_SEC=5
       - FAIL_OPEN=true
+      - API_KEYS=demo,load-test-client
+      # Trust X-Forwarded-For from any peer: gateways are only reachable through Nginx
+      # (expose, not ports), and Nginx overwrites that header with the real client address.
+      - FORWARDED_ALLOW_IPS=*
     depends_on:
       - redis
       - backend
@@ -36,6 +40,10 @@ services:
       - BUCKET_CAPACITY=20
       - REFILL_RATE_PER_SEC=5
       - FAIL_OPEN=true
+      - API_KEYS=demo,load-test-client
+      # Trust X-Forwarded-For from any peer: gateways are only reachable through Nginx
+      # (expose, not ports), and Nginx overwrites that header with the real client address.
+      - FORWARDED_ALLOW_IPS=*
     depends_on:
       - redis
       - backend
@@ -51,6 +59,10 @@ services:
       - BUCKET_CAPACITY=20
       - REFILL_RATE_PER_SEC=5
       - FAIL_OPEN=true
+      - API_KEYS=demo,load-test-client
+      # Trust X-Forwarded-For from any peer: gateways are only reachable through Nginx
+      # (expose, not ports), and Nginx overwrites that header with the real client address.
+      - FORWARDED_ALLOW_IPS=*
     depends_on:
       - redis
       - backend
