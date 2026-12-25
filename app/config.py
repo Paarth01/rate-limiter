@@ -22,5 +22,11 @@ class Settings:
 
     BACKEND_URL: str = os.getenv("BACKEND_URL", "http://backend:9000")
 
+    # Only these API keys get their own bucket (comma-separated). A missing or unknown
+    # key is limited by client IP instead, so inventing keys can't mint fresh quota.
+    API_KEYS: frozenset[str] = frozenset(
+        k.strip() for k in os.getenv("API_KEYS", "").split(",") if k.strip()
+    )
+
 
 settings = Settings()

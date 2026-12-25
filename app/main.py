@@ -31,9 +31,12 @@ app = FastAPI(title="Rate Limiting Gateway", lifespan=lifespan)
 
 
 def client_identity(request: Request) -> str:
-    # Prefer an API key header if present, fall back to client IP.
+    # An allowlisted API key gets its own bucket; anything else is limited by client IP.
+    # Behind Nginx, request.client.host is the real client because uvicorn applies
+    # X-Forwarded-For from trusted proxies (FORWARDED_ALLOW_IPS) and Nginx overwrites that
+    # header with $remote_addr, so a client cannot inject an address of its choosing.
     api_key = request.headers.get("x-api-key")
-    if api_key:
+    if api_key and api_key in settings.API_KEYS:
         return f"key:{api_key}"
     return f"ip:{request.client.host}"
 
