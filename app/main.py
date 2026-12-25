@@ -12,6 +12,14 @@ from app.rate_limiter import limiter
 
 INSTANCE_ID = os.getenv("INSTANCE_ID", "gateway")
 
+# Upstream response headers the proxy must not copy: hop-by-hop headers apply to one
+# connection only (RFC 9110 7.6.1), and content-length/content-encoding no longer match
+# once httpx has decoded the body (Starlette sets the correct length itself).
+_NOT_FORWARDED = frozenset({
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
+    "trailer", "transfer-encoding", "upgrade", "content-length", "content-encoding",
+})
+
 http_client: httpx.AsyncClient | None = None
 
 
@@ -43,7 +51,7 @@ def client_identity(request: Request) -> str:
 
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
-    if request.url.path in ("/health", "/metrics"):
+    if request.url.path == "/health":
         return await call_next(request)
 
     client_id = client_identity(request)
@@ -99,9 +107,10 @@ async def proxy(path: str, request: Request):
     except httpx.RequestError:
         return JSONResponse(status_code=502, content={"error": "backend_unreachable"})
 
-    return Response(
-        content=upstream.content,
-        status_code=upstream.status_code,
-        headers={"X-Served-By": INSTANCE_ID},
-        media_type=upstream.headers.get("content-type"),
-    )
+    response = Response(content=upstream.content, status_code=upstream.status_code)
+    # multi_items() keeps repeated headers (e.g. two Set-Cookie lines) separate.
+    for name, value in upstream.headers.multi_items():
+        if name.lower() not in _NOT_FORWARDED:
+            response.headers.append(name, value)
+    response.headers["X-Served-By"] = INSTANCE_ID
+    return response

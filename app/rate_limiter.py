@@ -140,8 +140,7 @@ class TokenBucketLimiter:
         # Redis is down (or the circuit is open because it recently was).
         # FAIL_OPEN lets traffic through (protects availability); flipping
         # this to False protects the backend but takes it fully offline
-        # whenever Redis has a bad day. Document whichever you pick — this
-        # is the tradeoff interviewers will ask about.
+        # whenever Redis has a bad day.
         return RateLimitResult(
             allowed=settings.FAIL_OPEN,
             tokens_remaining=-1,
