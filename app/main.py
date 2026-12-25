@@ -108,9 +108,16 @@ async def proxy(path: str, request: Request):
         return JSONResponse(status_code=502, content={"error": "backend_unreachable"})
 
     response = Response(content=upstream.content, status_code=upstream.status_code)
-    # multi_items() keeps repeated headers (e.g. two Set-Cookie lines) separate.
-    for name, value in upstream.headers.multi_items():
-        if name.lower() not in _NOT_FORWARDED:
-            response.headers.append(name, value)
+    # Headers named in Connection are hop-by-hop as well (RFC 9110 7.6.1).
+    skip = _NOT_FORWARDED | {
+        token.strip().lower()
+        for value in upstream.headers.get_list("connection")
+        for token in value.split(",")
+    }
+    # Copy the raw byte pairs: re-encoding httpx's decoded strings can fail (a UTF-8
+    # filename is not Latin-1) or change the bytes. Repeated headers stay separate.
+    response.raw_headers.extend(
+        (name, value) for name, value in upstream.headers.raw if name.decode("latin-1").lower() not in skip
+    )
     response.headers["X-Served-By"] = INSTANCE_ID
     return response
