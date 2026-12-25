@@ -76,9 +76,15 @@ class CircuitBreaker:
           entirely and short-circuit to the configured fallback until the
           cooldown elapses. This is the part that saves you from paying a
           connection-timeout penalty on every request during an outage.
-    HALF_OPEN: cooldown elapsed, let exactly one call through as a probe. If
-               it succeeds, close the circuit; if it fails, reopen and reset
-               the cooldown clock.
+    HALF_OPEN: cooldown elapsed, let exactly one call through as a probe while
+               every other caller keeps getting the fallback. If the probe
+               succeeds, close the circuit; if it fails, reopen and reset the
+               cooldown clock. A probe that never reports back (e.g. its
+               request was cancelled) expires after another cooldown, so the
+               breaker cannot get stuck.
+
+    Safe without a lock: allow_call/record_* are synchronous and run on one
+    asyncio event loop, so no two callers interleave inside them.
     """
 
     def __init__(self, failure_threshold: int, open_seconds: float):
@@ -86,6 +92,7 @@ class CircuitBreaker:
         self.open_seconds = open_seconds
         self._consecutive_failures = 0
         self._opened_at: float | None = None
+        self._probe_started_at: float | None = None
 
     def _state(self, now: float) -> str:
         if self._opened_at is None:
@@ -96,14 +103,26 @@ class CircuitBreaker:
 
     def allow_call(self, now: float) -> bool:
         """Whether a real Redis call should be attempted right now."""
-        return self._state(now) != "open"
+        state = self._state(now)
+        if state != "half_open":
+            return state == "closed"
+        probe_pending = (
+            self._probe_started_at is not None
+            and now - self._probe_started_at < self.open_seconds
+        )
+        if probe_pending:
+            return False
+        self._probe_started_at = now
+        return True
 
     def record_success(self):
         self._consecutive_failures = 0
         self._opened_at = None
+        self._probe_started_at = None
 
     def record_failure(self, now: float):
         self._consecutive_failures += 1
+        self._probe_started_at = None
         if self._consecutive_failures >= self.failure_threshold:
             self._opened_at = now
 

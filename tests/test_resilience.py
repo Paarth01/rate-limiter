@@ -34,6 +34,34 @@ class TestCircuitBreaker:
         cb.record_failure(now)
         assert cb.allow_call(now + 5.1) is True  # cooldown elapsed, probe allowed
 
+    def test_half_open_lets_exactly_one_probe_through(self):
+        cb = CircuitBreaker(failure_threshold=1, open_seconds=5)
+        now = time.time()
+        cb.record_failure(now)
+        assert cb.allow_call(now + 5.1) is True  # the probe
+        assert cb.allow_call(now + 5.2) is False  # concurrent callers keep the fallback
+        assert cb.allow_call(now + 5.3) is False
+        cb.record_success()  # probe succeeded -> closed for everyone
+        assert cb.allow_call(now + 5.4) is True
+        assert cb.allow_call(now + 5.5) is True
+
+    def test_failed_probe_reopens_the_circuit(self):
+        cb = CircuitBreaker(failure_threshold=1, open_seconds=5)
+        now = time.time()
+        cb.record_failure(now)
+        assert cb.allow_call(now + 5.1) is True  # probe
+        cb.record_failure(now + 5.1)  # probe failed -> open again, new cooldown
+        assert cb.allow_call(now + 6) is False
+        assert cb.allow_call(now + 10.2) is True  # next probe after the new cooldown
+
+    def test_probe_that_never_reports_back_expires(self):
+        cb = CircuitBreaker(failure_threshold=1, open_seconds=5)
+        now = time.time()
+        cb.record_failure(now)
+        assert cb.allow_call(now + 5.1) is True  # probe, then silence (e.g. cancelled)
+        assert cb.allow_call(now + 9) is False
+        assert cb.allow_call(now + 10.2) is True  # a new probe is allowed
+
     def test_success_resets_failure_count(self):
         cb = CircuitBreaker(failure_threshold=3, open_seconds=5)
         now = time.time()
