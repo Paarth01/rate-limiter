@@ -19,14 +19,19 @@ from app.config import settings
 # KEYS[1] = bucket key
 # ARGV[1] = capacity
 # ARGV[2] = refill_rate_per_sec
-# ARGV[3] = now (seconds, float)
-# ARGV[4] = requested tokens (usually 1)
+# ARGV[3] = requested tokens (usually 1)
+#
+# The clock comes from Redis (TIME), not from the calling gateway. If each replica
+# passed its own time.time(), a replica with a fast clock would grant extra refill and
+# a slow one would move last_refill backwards; one clock keeps every replica consistent.
+# Calling TIME before a write is allowed because Redis 7 replicates script effects.
 TOKEN_BUCKET_LUA = """
 local key = KEYS[1]
 local capacity = tonumber(ARGV[1])
 local refill_rate = tonumber(ARGV[2])
-local now = tonumber(ARGV[3])
-local requested = tonumber(ARGV[4])
+local requested = tonumber(ARGV[3])
+local t = redis.call("TIME")
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 
 local bucket = redis.call("HMGET", key, "tokens", "last_refill")
 local tokens = tonumber(bucket[1])
@@ -142,7 +147,7 @@ class TokenBucketLimiter:
         try:
             allowed, tokens_remaining = await self._script(
                 keys=[key],
-                args=[capacity, refill_rate, now, cost],
+                args=[capacity, refill_rate, cost],
             )
             self._breaker.record_success()
             return RateLimitResult(allowed=bool(allowed), tokens_remaining=float(tokens_remaining))

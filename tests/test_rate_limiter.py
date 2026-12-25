@@ -63,6 +63,25 @@ async def test_concurrent_requests_do_not_overshoot_capacity(limiter):
 
 
 @pytest.mark.asyncio
+async def test_gateway_clock_skew_does_not_affect_refill(limiter, monkeypatch):
+    # A gateway whose clock runs an hour ahead must not grant an hour's worth of refill:
+    # the bucket refills by Redis's clock. Only the gateway module's clock is skewed here;
+    # (fake) Redis keeps the real one, as a separate Redis server would.
+    import time
+    import types
+
+    import app.rate_limiter as rl
+
+    for _ in range(3):
+        await limiter.check("client-skew", capacity=3, refill_rate=0.001)  # empty the bucket
+
+    skewed = time.time() + 3600
+    monkeypatch.setattr(rl, "time", types.SimpleNamespace(time=lambda: skewed))
+    result = await limiter.check("client-skew", capacity=3, refill_rate=0.001)
+    assert result.allowed is False
+
+
+@pytest.mark.asyncio
 async def test_independent_clients_have_independent_buckets(limiter):
     r1 = await limiter.check("client-a", capacity=1, refill_rate=0.0001)
     r2 = await limiter.check("client-b", capacity=1, refill_rate=0.0001)
