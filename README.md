@@ -19,12 +19,13 @@ Every gateway replica is stateless and delegates the decision to Redis. The whol
 
 ## Key features
 
-- **Atomic token bucket in Lua:** refill, check and decrement in a single round trip, with a TTL so idle clients expire ([`app/rate_limiter.py`](app/rate_limiter.py)).
+- **Atomic token bucket in Lua:** refill, check and decrement in a single round trip, timed by Redis's own clock so every replica agrees, with a TTL so idle clients expire ([`app/rate_limiter.py`](app/rate_limiter.py)).
 - **Shared quota across replicas:** three FastAPI gateways behind Nginx (`least_conn`) hold no quota state of their own.
-- **Graceful degradation:** a closed/open/half-open circuit breaker stops calling Redis after repeated failures. `FAIL_OPEN` then chooses availability (let traffic through) or protection (reject).
+- **Graceful degradation:** a closed/open/half-open circuit breaker stops calling Redis after repeated failures and sends a single probe when the cooldown ends. `FAIL_OPEN` then chooses availability (let traffic through) or protection (reject).
 - **Standard client signalling:** `429` with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, plus `X-Served-By` to show which replica answered.
-- **Pooled upstream proxy:** surviving requests are forwarded to the backend over one reused `httpx.AsyncClient`. The gateway returns `502` if the backend is unreachable.
-- **Tests + CI:** 14 tests (limiter and resilience) run on every push to `main` and every pull request, followed by a Docker image build.
+- **Client identity that can't be gamed:** only allowlisted API keys (`API_KEYS`) get their own bucket; anything else is limited by the real client IP, which Nginx passes in a header clients can't spoof.
+- **Pooled upstream proxy:** surviving requests are forwarded to the backend over one reused `httpx.AsyncClient`, with the backend's status, body and headers. The gateway returns `502` if the backend is unreachable.
+- **Tests + CI:** 22 tests (limiter, resilience, client identity, proxy) run on every push to `main` and every pull request, followed by a Docker image build.
 
 ## Tech stack
 
@@ -95,7 +96,9 @@ All settings are environment variables ([`app/config.py`](app/config.py)):
 | `REFILL_RATE_PER_SEC` | `5` | Long-run allowed rate |
 | `FAIL_OPEN` | `true` | Allow traffic when Redis is unavailable |
 | `CIRCUIT_FAILURE_THRESHOLD` | `3` | Consecutive Redis failures before the circuit opens |
-| `CIRCUIT_OPEN_SECONDS` | `5` | How long the circuit stays open before retrying Redis |
+| `CIRCUIT_OPEN_SECONDS` | `5` | How long the circuit stays open before a single probe retries Redis |
+| `API_KEYS` | empty | Comma-separated keys that get their own bucket; other requests are limited by client IP. Compose sets `demo,load-test-client` |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Read by uvicorn: peers whose `X-Forwarded-For` is trusted. Compose sets `*` because gateways are only reachable through Nginx, which overwrites the header |
 
 ## Usage
 
@@ -113,13 +116,15 @@ The first ~20 requests return `200` with a falling `X-RateLimit-Remaining`, whic
 
 ```bash
 pip install -r requirements.txt
-pytest tests/ -v          # 14 tests
+pytest tests/ -v          # 22 tests
 ```
 
 | Test file | What it covers |
 |---|---|
-| `tests/test_rate_limiter.py` | Capacity, empty bucket, refill over time, 50 concurrent requests against a 10-token bucket (exactly 10 allowed), per-client isolation |
-| `tests/test_resilience.py` | Circuit-breaker state transitions, fail-open vs fail-closed fallback |
+| `tests/test_rate_limiter.py` | Capacity, empty bucket, refill over time, 50 concurrent requests against a 10-token bucket (exactly 10 allowed), refill unaffected by a skewed gateway clock, per-client isolation |
+| `tests/test_resilience.py` | Circuit-breaker state transitions including a single half-open probe and probe expiry, fail-open vs fail-closed fallback |
+| `tests/test_identity.py` | API-key allowlist with IP fallback; the Nginx/Compose settings that make client IPs trustworthy |
+| `tests/test_proxy.py` | Upstream status, body and headers (including repeated `Set-Cookie`) reach the client |
 
 > [!NOTE]
 > The tests use `fakeredis`, which runs the Lua script in-process. They prove the script logic is correct. They don't exercise three real processes sharing one Redis; the load test below does that.
@@ -141,7 +146,7 @@ Recorded run: 100 users sharing **one API key**, 6 min 34 s. The full report is 
 | Latency p50 / p95 / p99 | 97 / 180 / 220 ms |
 | Max latency | 197 s (a stall during the run; see limitations) |
 
-**How to read the 751:** one shared bucket (capacity 20, refill 5/s) can admit at most `20 + 5·t` requests in `t` seconds of traffic, assuming the gateways' clocks agree (each gateway passes its own time to the script; see the clock-source limitation below). Three independent per-replica buckets could admit three times that. The observed 751 is within the single-bucket bound and far below the three-bucket one. That is consistent with one shared quota, but it is not a controlled experiment: no per-replica breakdown was recorded.
+**How to read the 751:** one shared bucket (capacity 20, refill 5/s) can admit at most `20 + 5·t` requests in `t` seconds of traffic (the bucket refills by Redis's clock; this run predates that change, but all three gateways ran on one host and shared its clock). Three independent per-replica buckets could admit three times that. The observed 751 is within the single-bucket bound and far below the three-bucket one. That is consistent with one shared quota, but it is not a controlled experiment: no per-replica breakdown was recorded.
 
 ## Project structure
 
@@ -154,6 +159,8 @@ app/
 tests/
   test_rate_limiter.py   Correctness and concurrency (fakeredis + Lua)
   test_resilience.py     Circuit breaker and fail-open/closed behaviour
+  test_identity.py       Client identity: API-key allowlist, proxy setup
+  test_proxy.py          Upstream response forwarding
   locustfile.py          Load test
 nginx/nginx.conf    least_conn across three gateways
 docker-compose.yml  Redis + backend + 3 gateways + Nginx
@@ -162,9 +169,9 @@ docker-compose.yml  Redis + backend + 3 gateways + Nginx
 
 ## Technical implementation
 
-**Token bucket script.** It reads `tokens` and `last_refill` with `HMGET` and adds `elapsed × refill_rate` (capped at capacity). It decrements if enough tokens remain, then writes the state back and sets `EXPIRE` to `capacity / rate + 60` seconds. Because the script runs atomically, two concurrent calls can never both spend the last token.
+**Token bucket script.** It reads the current time from Redis (`TIME`), so gateways with skewed clocks can't over-refill a bucket. It reads `tokens` and `last_refill` with `HMGET` and adds `elapsed × refill_rate` (capped at capacity). It decrements if enough tokens remain, then writes the state back and sets `EXPIRE` to `capacity / rate + 60` seconds. Because the script runs atomically, two concurrent calls can never both spend the last token.
 
-**Circuit breaker.** It counts consecutive Redis failures. At the threshold it opens and skips Redis entirely for `CIRCUIT_OPEN_SECONDS`, so requests stop paying a connection-timeout penalty during an outage. When the window expires, Redis calls resume: a success closes the circuit, and a failure re-opens it immediately.
+**Circuit breaker.** It counts consecutive Redis failures. At the threshold it opens and skips Redis entirely for `CIRCUIT_OPEN_SECONDS`, so requests stop paying a connection-timeout penalty during an outage. When the window expires, exactly one request probes Redis while the rest keep the fallback: a success closes the circuit, and a failure re-opens it. A probe that never reports back expires after another window.
 
 ## Design decisions & trade-offs
 
@@ -180,9 +187,10 @@ docker-compose.yml  Redis + backend + 3 gateways + Nginx
 
 These are known gaps in the current code, listed so a reviewer doesn't have to find them:
 
-- **Clock source:** each gateway passes its own `time.time()` into the script, so clock skew between replicas affects the refill amount. The fix is to read `redis.call('TIME')` inside the script.
-- **Half-open state:** once the open window expires, every concurrent request retries Redis, not one probe. The fix is to gate a single probe.
-- **Client identity behind Nginx:** uvicorn doesn't run with `--proxy-headers`, so IP-identified clients all appear as the Nginx address and share one bucket. `x-api-key` values are also unauthenticated, so a client can rotate keys to get fresh buckets.
+- **API keys are a static allowlist:** keys live in an environment variable and are compared as plain strings; there is no key rotation or per-key limit yet.
+- **IP-based limiting is coarse:** clients behind one NAT share a bucket.
+- **Trusted-proxy setup:** `FORWARDED_ALLOW_IPS=*` is only safe because gateways are reachable solely through Nginx. Exposing a gateway port directly would let clients spoof their IP.
+- **Breaker state is per process:** each replica opens and probes independently.
 - **Load-test stall:** the 197 s maximum latency hasn't been investigated yet.
 - **Next steps:** a CI job that runs two gateways against one Redis and asserts the shared quota; per-route limits; Redis Sentinel or Cluster to remove the single point of failure.
 
