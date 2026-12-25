@@ -24,7 +24,7 @@ Every gateway replica is stateless and delegates the decision to Redis. The whol
 - **Graceful degradation:** a closed/open/half-open circuit breaker stops calling Redis after repeated failures. `FAIL_OPEN` then chooses availability (let traffic through) or protection (reject).
 - **Standard client signalling:** `429` with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, plus `X-Served-By` to show which replica answered.
 - **Pooled upstream proxy:** surviving requests are forwarded to the backend over one reused `httpx.AsyncClient`. The gateway returns `502` if the backend is unreachable.
-- **Tests + CI:** 14 tests (limiter and resilience) run on every push, followed by a Docker image build.
+- **Tests + CI:** 14 tests (limiter and resilience) run on every push to `main` and every pull request, followed by a Docker image build.
 
 ## Tech stack
 
@@ -141,7 +141,7 @@ Recorded run: 100 users sharing **one API key**, 6 min 34 s. The full report is 
 | Latency p50 / p95 / p99 | 97 / 180 / 220 ms |
 | Max latency | 197 s (a stall during the run; see limitations) |
 
-**How to read the 751:** one shared bucket (capacity 20, refill 5/s) can admit at most `20 + 5·t` requests in `t` seconds of traffic. Three independent per-replica buckets could admit three times that. The observed 751 is within the single-bucket bound and far below the three-bucket one. That is consistent with one shared quota, but it is not a controlled experiment: no per-replica breakdown was recorded.
+**How to read the 751:** one shared bucket (capacity 20, refill 5/s) can admit at most `20 + 5·t` requests in `t` seconds of traffic, assuming the gateways' clocks agree (each gateway passes its own time to the script; see the clock-source limitation below). Three independent per-replica buckets could admit three times that. The observed 751 is within the single-bucket bound and far below the three-bucket one. That is consistent with one shared quota, but it is not a controlled experiment: no per-replica breakdown was recorded.
 
 ## Project structure
 
