@@ -1,278 +1,191 @@
-# Distributed rate limiter / API gateway
+# Distributed Rate-Limiting API Gateway
 
-A rate-limiting API gateway that stays correct when horizontally scaled across
-multiple stateless instances, using Redis as shared state and a Lua script for
-atomic check-and-decrement.
+> A token-bucket API gateway that enforces one shared quota per client across horizontally scaled, stateless replicas, using an atomic Redis Lua script.
 
-## Why this exists
+[![CI](https://github.com/Paarth01/rate-limiter/actions/workflows/ci.yml/badge.svg)](https://github.com/Paarth01/rate-limiter/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.12-0ea5e9)
+![Redis](https://img.shields.io/badge/redis-7%20%2B%20Lua-0ea5e9)
+![License](https://img.shields.io/badge/license-MIT-0ea5e9)
 
-A rate limiter is trivial on a single process — keep a counter in memory. It
-gets interesting the moment you run more than one instance behind a load
-balancer: two instances can each independently think a client has quota left,
-both allow the request, and the client ends up over its limit. This project
-demonstrates the standard fix (centralized state + atomic operations) and
-proves it holds under concurrency with a test that fires 50 simultaneous
-requests at a 10-token bucket and asserts exactly 10 get through.
+![Docker Compose stack running](docs/screenshots/docker-compose-stack-running.png)
 
-## System design
+## Problem
 
-### Requirements
+A rate limiter on one process is just a counter in memory. Behind a load balancer it breaks: each replica keeps its own count, so a client spread across three replicas gets roughly three times its quota. A naive shared-state fix (`GET` → compute → `SET` in Redis) also fails under concurrency, because two replicas can both read "1 token left" before either writes.
 
-**Functional**
-- Limit requests per client (API key or IP) to a configurable rate.
-- Allow short bursts up to a cap, not just a smooth average rate.
-- Return standard signaling (`429`, `Retry-After`, `X-RateLimit-*`) so
-  well-behaved clients can back off correctly.
-- Enforce the *same* limit for a client regardless of which backend
-  instance handles their request.
+## Solution
 
-**Non-functional**
-- Horizontally scalable: adding gateway replicas must not let clients
-  bypass the limit by chance-hitting a "fresh" instance.
-- Low added latency: the limiter sits in the hot path of every request, so
-  it needs to cost single-digit milliseconds, not tens.
-- Available: a dependency outage (Redis) should degrade gracefully rather
-  than take the whole backend down, unless explicitly configured otherwise.
-- Correct under concurrency: many simultaneous requests for the same
-  client must not overshoot the limit due to race conditions.
+Every gateway replica is stateless and delegates the decision to Redis. The whole refill → check → decrement step runs as **one Lua script**, which Redis executes atomically. No other command can interleave, so the quota holds no matter how many replicas call it at once. A circuit breaker and an explicit fail-open/fail-closed policy decide what happens when Redis itself is unavailable.
 
-### Capacity estimate (back-of-envelope)
+## Key features
 
-- Target: ~150 req/s sustained per gateway replica (measured, see Load
-  testing below), so 3 replicas ≈ 450 req/s aggregate before Nginx becomes
-  the bottleneck.
-- Each rate-limit check is one Redis round trip (~1-2ms locally, higher
-  over a real network) executing a small Lua script — O(1) work per
-  request, independent of client count.
-- Redis memory: one hash per active client (`tokens`, `last_refill`), each
-  a few dozen bytes, with a TTL so idle clients expire automatically.
-  100K concurrent clients ≈ single-digit MB — this is not memory-bound at
-  any realistic scale for one Redis node.
-- The bottleneck at scale is Redis's single-threaded command throughput
-  (~100K+ ops/sec for simple operations), which comfortably outpaces what
-  a handful of gateway replicas can generate.
+- **Atomic token bucket in Lua:** refill, check and decrement in a single round trip, with a TTL so idle clients expire ([`app/rate_limiter.py`](app/rate_limiter.py)).
+- **Shared quota across replicas:** three FastAPI gateways behind Nginx (`least_conn`) hold no quota state of their own.
+- **Graceful degradation:** a closed/open/half-open circuit breaker stops calling Redis after repeated failures. `FAIL_OPEN` then chooses availability (let traffic through) or protection (reject).
+- **Standard client signalling:** `429` with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, plus `X-Served-By` to show which replica answered.
+- **Pooled upstream proxy:** surviving requests are forwarded to the backend over one reused `httpx.AsyncClient`. The gateway returns `502` if the backend is unreachable.
+- **Tests + CI:** 14 tests (limiter and resilience) run on every push to `main` and every pull request, followed by a Docker image build.
 
-### High-level architecture
+## Tech stack
 
-```
-                         ┌──────────────┐
-                         │   Clients    │
-                         └──────┬───────┘
-                                │
-                         ┌──────▼───────┐
-                         │ Nginx (LB)   │  least_conn
-                         └──────┬───────┘
-              ┌─────────────────┼─────────────────┐
-              │                 │                 │
-        ┌─────▼─────┐    ┌──────▼─────┐    ┌──────▼─────┐
-        │ Gateway A │    │  Gateway B │    │  Gateway C │   stateless,
-        │ (FastAPI) │    │  (FastAPI) │    │  (FastAPI) │   identical
-        └─────┬─────┘    └──────┬─────┘    └──────┬─────┘
-              │                 │                 │
-              └─────────────────┼─────────────────┘
-                                │
-                         ┌──────▼───────┐
-                         │    Redis     │  shared token-bucket
-                         │ (Lua script) │  state, single source
-                         └──────┬───────┘  of truth for quota
-                                │
-                         ┌──────▼───────┐
-                         │  Backend API │
-                         └──────────────┘
+| Layer | Tech |
+|---|---|
+| Gateway | Python 3.12, FastAPI, uvicorn, httpx |
+| Shared state | Redis 7, Lua script via `redis.asyncio` `register_script` (EVALSHA) |
+| Load balancing | Nginx 1.27 (`least_conn`) |
+| Infra | Docker, Docker Compose |
+| Testing | pytest, pytest-asyncio, fakeredis (with Lua), Locust |
+| CI | GitHub Actions |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    C[Clients] --> N[Nginx<br/>least_conn]
+    N --> A[Gateway A]
+    N --> B[Gateway B]
+    N --> G[Gateway C]
+    A & B & G -- "EVALSHA token_bucket.lua" --> R[(Redis<br/>one hash per client)]
+    A & B & G -- "allowed → proxy" --> API[Backend API]
 ```
 
-### Request flow (single request, happy path)
+### Request flow
 
-1. Client sends a request to Nginx with an `x-api-key` header (or falls
-   back to source IP).
-2. Nginx picks a gateway replica via `least_conn` and forwards the request.
-3. The gateway's middleware extracts the client identity and calls Redis
-   with the Lua script: `EVALSHA <sha> 1 ratelimit:<client> <capacity>
-   <refill_rate> <now> <cost>`.
-4. Redis atomically: refills tokens based on elapsed time since
-   `last_refill`, checks if `tokens >= cost`, decrements if so, writes the
-   new state back, and returns `(allowed, tokens_remaining)` — all inside
-   one indivisible script execution.
-5. If `allowed`, the gateway proxies the request to the backend over a
-   pooled `httpx` client and returns the response with `X-RateLimit-*`
-   headers attached.
-6. If not allowed, the gateway short-circuits with `429` + `Retry-After`
-   without ever touching the backend.
-
-### Why this design and not the alternatives
-
-| Approach | Problem it avoids | Problem it introduces |
-|---|---|---|
-| In-memory counter per replica | Simplest, zero extra infra | Each replica has its own view of quota — 3 replicas ≈ 3x the intended limit |
-| Redis GET → compute → SET (no Lua) | Shares state | Not atomic — concurrent requests can interleave between the read and the write, both seeing "quota available" |
-| Distributed lock + GET/SET | Atomic | Extra round trip for the lock itself, and lock contention adds latency under load |
-| **Redis Lua script (this project)** | Atomic in one round trip, no lock needed | Ties the limiter to Redis being reachable — mitigated by the circuit breaker + fail-open/closed policy |
-| Sliding window log | Most precise limit | O(n) memory per client (stores every request timestamp) instead of O(1) |
-
-### Failure modes and how they're handled
-
-- **Redis is slow or down:** the circuit breaker trips after N consecutive
-  failures and stops calling Redis entirely for a cooldown window, falling
-  back to a configured fail-open/fail-closed decision instead of paying a
-  connection-timeout cost on every single request. See `CircuitBreaker` in
-  `app/rate_limiter.py`.
-- **A gateway replica crashes:** stateless by design — Nginx routes around
-  it, no rate-limit state is lost because none of it lived on that
-  replica.
-- **Backend is slow or down:** the gateway's proxy call has a timeout and
-  returns `502` rather than hanging indefinitely; the rate limiter itself
-  is unaffected since it never touches the backend for rejected requests.
-- **Clock skew across replicas:** the token bucket only cares about
-  *elapsed* time (`now - last_refill`) read from Redis's own clock context
-  passed in by whichever replica made the call — small skew between
-  gateway hosts doesn't affect correctness since Redis is the single
-  source of truth for `last_refill`, not each replica's local clock.
-
-### What doesn't scale here (and the honest fix)
-
-Redis itself is currently a single point of failure and a single
-throughput ceiling — every replica funnels through one Redis node. That's
-fine at this project's scale (measured ~450 req/s aggregate, Redis capable
-of 100K+ ops/sec), but a genuinely large-scale version would need Redis
-Cluster or Sentinel for HA, and possibly sharding rate-limit keys across
-nodes by client ID hash if a single node's command throughput ever became
-the bottleneck. That's listed under Possible extensions below rather than
-implemented, since it adds real operational complexity that isn't
-justified at this scale — but it's the first thing to point out
-unprompted in an interview.
-
-
-
-```
-Clients -> Nginx (load balancer) -> Gateway A / B / C (FastAPI, stateless)
-                                              |
-                                           Redis (shared token bucket state)
-                                              |
-                                         Backend API
+```mermaid
+sequenceDiagram
+    participant Client
+    participant GW as Gateway replica
+    participant Redis
+    participant API as Backend
+    Client->>GW: GET /api/hello (x-api-key)
+    GW->>Redis: EVALSHA bucket(key, capacity, rate, now, cost)
+    Note over Redis: refill → check → decrement<br/>atomically in one script
+    Redis-->>GW: {allowed, tokens_left}
+    alt allowed
+        GW->>API: proxy request (pooled httpx)
+        API-->>GW: 200
+        GW-->>Client: 200 + X-RateLimit-* headers
+    else empty bucket
+        GW-->>Client: 429 + Retry-After
+    end
 ```
 
-Each gateway instance is identical and stateless — none of them hold rate
-limit counters locally. All of them call the same Redis instance, which runs
-the token bucket logic as a single atomic Lua script per request.
+## Getting started
 
-## Algorithm: token bucket
+### Prerequisites
+Docker with Docker Compose. Python 3.12 is only needed to run the tests locally.
 
-Each client (identified by API key or IP) gets a bucket with:
-- `capacity` — max tokens (burst allowance)
-- `refill_rate` — tokens added per second
-
-On each request: refill based on elapsed time since last check, then check
-if a token is available, decrement if so, reject with `429` if not. The
-refill + check + decrement happens inside one Lua script, so Redis executes
-it as a single atomic unit — no race condition between "read" and "write"
-even with concurrent callers.
-
-## Design decisions worth knowing for an interview
-
-- **Why Redis + Lua instead of a distributed lock?** A lock around
-  GET/compute/SET works but adds a network round trip and lock-contention
-  latency under load. A single Lua script does the whole operation in one
-  round trip with guaranteed atomicity — faster and simpler.
-- **Fail-open vs fail-closed on Redis outage.** This project defaults to
-  fail-open (`FAIL_OPEN=true`): if Redis is unreachable, requests are let
-  through rather than rejected. That protects availability of the backend at
-  the cost of the rate limit being unenforced during the outage. Flip the
-  env var to fail-closed if protecting the backend from abuse matters more
-  than uptime for your use case — that tradeoff should be a conscious choice,
-  not a default.
-- **Why token bucket over sliding window?** Token bucket allows short bursts
-  up to `capacity` while still enforcing a long-run average rate, which
-  matches how most real clients behave (bursty, not perfectly smooth).
-  Sliding window log is more precise but costs more memory per client
-  (stores every request timestamp instead of two numbers).
-
-## Running it
+### Run the full stack
 
 ```bash
+git clone https://github.com/Paarth01/rate-limiter.git
+cd rate-limiter
 docker compose up --build
 ```
 
-This starts Redis, a mock backend, three gateway replicas, and Nginx as the
-load balancer on `http://localhost:8080`.
+This starts Redis, a mock backend, three gateway replicas and Nginx on `http://localhost:8080`.
+
+### Configuration
+
+All settings are environment variables ([`app/config.py`](app/config.py)):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BUCKET_CAPACITY` | `20` | Burst size (max tokens) |
+| `REFILL_RATE_PER_SEC` | `5` | Long-run allowed rate |
+| `FAIL_OPEN` | `true` | Allow traffic when Redis is unavailable |
+| `CIRCUIT_FAILURE_THRESHOLD` | `3` | Consecutive Redis failures before the circuit opens |
+| `CIRCUIT_OPEN_SECONDS` | `5` | How long the circuit stays open before retrying Redis |
+
+## Usage
 
 ```bash
-# Watch requests get distributed across gateway-a/b/c via the X-Served-By header
-for i in $(seq 1 10); do curl -s -D- http://localhost:8080/api/hello -H "x-api-key: demo" | grep -E "X-Served-By|X-RateLimit"; done
+# Requests are spread across replicas, but they all draw from one shared bucket
+for i in $(seq 1 25); do
+  curl -s -o /dev/null -D - http://localhost:8080/api/hello -H "x-api-key: demo" \
+    | grep -E "HTTP/|X-Served-By|X-RateLimit-Remaining"
+done
 ```
 
-## Running tests
+The first ~20 requests return `200` with a falling `X-RateLimit-Remaining`, whichever replica serves them. After that you get `429` until tokens refill at 5 per second.
+
+## Testing
 
 ```bash
 pip install -r requirements.txt
-pytest tests/ -v
+pytest tests/ -v          # 14 tests
 ```
 
-## Load testing
+| Test file | What it covers |
+|---|---|
+| `tests/test_rate_limiter.py` | Capacity, empty bucket, refill over time, 50 concurrent requests against a 10-token bucket (exactly 10 allowed), per-client isolation |
+| `tests/test_resilience.py` | Circuit-breaker state transitions, fail-open vs fail-closed fallback |
+
+> [!NOTE]
+> The tests use `fakeredis`, which runs the Lua script in-process. They prove the script logic is correct. They don't exercise three real processes sharing one Redis; the load test below does that.
+
+### Load test (full 3-replica stack, one machine)
 
 ```bash
 locust -f tests/locustfile.py --host http://localhost:8080
 ```
 
-Open `http://localhost:8089` to set concurrent users and watch live
-throughput, latency percentiles, and 429 rate.
-
-### Real results (100 users, 20/s ramp, 6m34s, full 3-replica stack)
-
-**The full stack running (Redis, backend, 3 gateway replicas, Nginx):**
-
-![Docker Compose stack running](docs/screenshots/docker-compose-stack-running.png)
-
-**Load test configuration used:**
-
-![Locust test configuration](docs/screenshots/locust-test-config.png)
+Recorded run: 100 users sharing **one API key**, 6 min 34 s. The full report is in [`docs/locust-report.html`](docs/locust-report.html).
 
 | Metric | Value |
 |---|---|
 | Total requests | 56,902 |
-| Successful (200) | 751 |
-| Rate-limited (429) | 56,151 |
-| Aggregate throughput | 144.5 req/s |
-| Median latency | 97ms |
-| p95 latency | 180ms |
-| p99 latency | 220ms |
+| Allowed (`200`) | 751 |
+| Rate-limited (`429`) | 56,151 |
+| Aggregate throughput (whole stack) | 144.5 req/s |
+| Latency p50 / p95 / p99 | 97 / 180 / 220 ms |
+| Max latency | 197 s (a stall during the run; see limitations) |
 
-The full interactive Locust report (request timeline, response time
-distribution, per-endpoint breakdown) is saved at
-[`docs/locust-report.html`](docs/locust-report.html) — download it and
-open it in a browser to explore the raw data behind the table above.
-
-This run used a single API key across all 100 simulated users, so every
-request competed for one shared 20-token bucket (`BUCKET_CAPACITY=20`).
-Only 751 of 56,902 requests (1.3%) got through — close to what a *single*
-shared bucket allows, not ~3x that number. That's the actual thing this
-project is meant to prove: without Redis as shared state, each of the 3
-independent gateway replicas would have let its own ~20-request burst
-through, yielding roughly 60 successes instead of ~20. Getting a number
-consistent with one global bucket, under real concurrent load across
-process boundaries, is direct evidence the atomic Lua script correctly
-serializes state across replicas that share no memory with each other.
-
+**How to read the 751:** one shared bucket (capacity 20, refill 5/s) can admit at most `20 + 5·t` requests in `t` seconds of traffic, assuming the gateways' clocks agree (each gateway passes its own time to the script; see the clock-source limitation below). Three independent per-replica buckets could admit three times that. The observed 751 is within the single-bucket bound and far below the three-bucket one. That is consistent with one shared quota, but it is not a controlled experiment: no per-replica breakdown was recorded.
 
 ## Project structure
 
 ```
 app/
-  main.py          FastAPI gateway: middleware enforces the limit, proxies to backend
-  rate_limiter.py  Token bucket logic + atomic Lua script
-  mock_backend.py  Trivial backend the gateway protects, for local testing
-  config.py        Env-driven settings (capacity, refill rate, fail-open/closed)
+  main.py           FastAPI gateway: rate-limit middleware + proxy
+  rate_limiter.py   Lua token bucket + circuit breaker + fallback policy
+  config.py         Environment-driven settings
+  mock_backend.py   Minimal backend for local testing
 tests/
-  test_rate_limiter.py  Unit + concurrency correctness tests (fakeredis)
-  locustfile.py          Load test script
-nginx/nginx.conf   Load balancer config, least_conn across 3 replicas
-docker-compose.yml Full stack: redis + backend + 3 gateways + nginx
-.github/workflows/ci.yml  Test + Docker build on push
+  test_rate_limiter.py   Correctness and concurrency (fakeredis + Lua)
+  test_resilience.py     Circuit breaker and fail-open/closed behaviour
+  locustfile.py          Load test
+nginx/nginx.conf    least_conn across three gateways
+docker-compose.yml  Redis + backend + 3 gateways + Nginx
+.github/workflows/ci.yml   Tests, then Docker build
 ```
 
-## Possible extensions
+## Technical implementation
 
-- Per-endpoint rate limits (different buckets for `/search` vs `/checkout`)
-- Sliding window log as a second, swappable strategy
-- Redis Cluster for the state store itself, to remove Redis as a single point
-  of failure (currently the one part of this system that isn't horizontally
-  redundant)
+**Token bucket script.** It reads `tokens` and `last_refill` with `HMGET` and adds `elapsed × refill_rate` (capped at capacity). It decrements if enough tokens remain, then writes the state back and sets `EXPIRE` to `capacity / rate + 60` seconds. Because the script runs atomically, two concurrent calls can never both spend the last token.
+
+**Circuit breaker.** It counts consecutive Redis failures. At the threshold it opens and skips Redis entirely for `CIRCUIT_OPEN_SECONDS`, so requests stop paying a connection-timeout penalty during an outage. When the window expires, Redis calls resume: a success closes the circuit, and a failure re-opens it immediately.
+
+## Design decisions & trade-offs
+
+| Decision | Why | Trade-off |
+|---|---|---|
+| Redis + Lua instead of a distributed lock | Atomic in one round trip; no lock contention | Couples enforcement to Redis availability |
+| Token bucket instead of sliding-window log | O(1) state per client; allows realistic bursts | Less precise at window edges |
+| Fail-open by default | A Redis outage shouldn't take the API down | Limits aren't enforced during the outage; set `FAIL_OPEN=false` to protect the backend instead |
+| Stateless gateways | Replicas can be added or killed freely; no state to lose | Every request makes a Redis round trip |
+| Pooled `httpx` client | Avoids a new TCP connection per proxied request | One more lifecycle to manage |
+
+## Limitations & future work
+
+These are known gaps in the current code, listed so a reviewer doesn't have to find them:
+
+- **Clock source:** each gateway passes its own `time.time()` into the script, so clock skew between replicas affects the refill amount. The fix is to read `redis.call('TIME')` inside the script.
+- **Half-open state:** once the open window expires, every concurrent request retries Redis, not one probe. The fix is to gate a single probe.
+- **Client identity behind Nginx:** uvicorn doesn't run with `--proxy-headers`, so IP-identified clients all appear as the Nginx address and share one bucket. `x-api-key` values are also unauthenticated, so a client can rotate keys to get fresh buckets.
+- **Load-test stall:** the 197 s maximum latency hasn't been investigated yet.
+- **Next steps:** a CI job that runs two gateways against one Redis and asserts the shared quota; per-route limits; Redis Sentinel or Cluster to remove the single point of failure.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
