@@ -25,7 +25,7 @@ Every gateway replica is stateless and delegates the decision to Redis. The whol
 - **Standard client signalling:** `429` with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, plus `X-Served-By` to show which replica answered.
 - **Client identity that can't be gamed:** only allowlisted API keys (`API_KEYS`) get their own bucket; anything else is limited by the real client IP, which Nginx passes in a header clients can't spoof.
 - **Pooled upstream proxy:** surviving requests are forwarded to the backend over one reused `httpx.AsyncClient`, with the backend's status, body and headers. The gateway returns `502` if the backend is unreachable.
-- **Tests + CI:** 22 tests (limiter, resilience, client identity, proxy) run on every push to `main` and every pull request, followed by a Docker image build.
+- **Tests + CI:** 23 tests (limiter, resilience, client identity, proxy) run on every push to `main` and every pull request, followed by a Docker image build.
 
 ## Tech stack
 
@@ -116,7 +116,7 @@ The first ~20 requests return `200` with a falling `X-RateLimit-Remaining`, whic
 
 ```bash
 pip install -r requirements.txt
-pytest tests/ -v          # 22 tests
+pytest tests/ -v          # 23 tests
 ```
 
 | Test file | What it covers |
