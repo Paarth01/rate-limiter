@@ -1,18 +1,19 @@
 """
-Two gateway processes, one Redis: do they enforce one quota?
+Several gateway processes, one Redis: do they enforce one quota?
 
 The unit tests run the Lua script in fakeredis, inside one process. These tests send real HTTP
-requests to two running gateways and check that they draw from one bucket: with a bucket per
-gateway, twice as many requests would get through. CI's `shared-quota` job starts the gateways
-with Docker Compose (docker-compose.ci.yml); to run them yourself, point these variables at
-gateways configured the same way:
+requests to running gateways and check that they draw from one bucket: with a bucket per
+gateway, each gateway would let a full bucket through. CI's `shared-quota` job starts two
+gateways with Docker Compose (docker-compose.ci.yml); to run them yourself, point these
+variables at gateways configured the same way:
 
-    GATEWAY_URLS=http://localhost:8001,http://localhost:8002   # two or more gateways
+    GATEWAY_URLS=http://localhost:8001,http://localhost:8002   # two or more, comma-separated
     REDIS_URL=redis://localhost:6379/0                         # the Redis they share
     BUCKET_CAPACITY=10                                         # as the gateways are set
 
-The gateways must refill slowly enough that no token comes back during a test (CI uses 0.01/s)
-and must allow the API keys used below. Skipped unless GATEWAY_URLS is set.
+Every gateway listed is used. They must refill slowly enough that no token comes back during a
+test (CI uses 0.01/s) and must allow the API keys used below. Skipped unless GATEWAY_URLS is
+set; with REQUIRE_GATEWAYS=1 (as in CI) a missing or malformed GATEWAY_URLS fails instead.
 """
 
 import os
@@ -22,10 +23,21 @@ import httpx
 import pytest
 import redis
 
-URLS = [u.strip() for u in os.getenv("GATEWAY_URLS", "").split(",") if u.strip()]
+RAW_URLS = os.getenv("GATEWAY_URLS")
+URLS = [u.strip() for u in (RAW_URLS or "").split(",") if u.strip()]
 CAPACITY = int(os.getenv("BUCKET_CAPACITY", "10"))
 
-pytestmark = pytest.mark.skipif(len(URLS) < 2, reason="set GATEWAY_URLS to two or more running gateways")
+pytestmark = pytest.mark.skipif(
+    RAW_URLS is None and os.getenv("REQUIRE_GATEWAYS") != "1",
+    reason="set GATEWAY_URLS to two or more running gateways",
+)
+
+
+@pytest.fixture(autouse=True)
+def gateways_listed():
+    # Not a skip: a job that runs only these tests would otherwise pass without testing anything.
+    assert len(URLS) >= 2, f"GATEWAY_URLS must list two or more gateways, comma-separated; got {RAW_URLS!r}"
+    assert CAPACITY >= len(URLS), "each gateway should be able to admit a request"
 
 
 def fresh_bucket(key: str) -> str:
@@ -45,32 +57,42 @@ def call(client: httpx.Client, url: str, key: str) -> dict:
     return {
         "status": r.status_code,
         "served_by": r.headers.get("x-served-by"),
+        "limit": r.headers.get("x-ratelimit-limit"),
         "remaining": r.headers.get("x-ratelimit-remaining"),
+        "retry_after": r.headers.get("retry-after"),
         "degraded": r.headers.get("x-ratelimit-degraded"),
     }
 
 
+def check_one_policy(results: list) -> None:
+    """Every gateway reached Redis and enforces the same capacity and refill rate."""
+    assert not [r for r in results if r["degraded"]], "a gateway could not reach Redis"
+    assert {r["limit"] for r in results} == {str(CAPACITY)}, "gateways disagree on the capacity"
+    # Retry-After is derived from the refill rate (app/main.py)
+    assert len({r["retry_after"] for r in results if r["status"] == 429}) == 1, "gateways disagree on the refill rate"
+
+
 def test_gateways_count_down_one_bucket(client):
     key = fresh_bucket("ci-sequential")
-    results = [call(client, URLS[i % 2], key) for i in range(3 * CAPACITY)]  # alternate between gateways
+    results = [call(client, URLS[i % len(URLS)], key) for i in range(3 * CAPACITY)]  # each gateway in turn
 
-    assert not [r for r in results if r["degraded"]], "a gateway could not reach Redis"
+    check_one_policy(results)
     allowed = [r for r in results if r["status"] == 200]
-    # a bucket per gateway would let 2 x CAPACITY through
+    # a bucket per gateway would let a full bucket through each of them
     assert len(allowed) == CAPACITY, [r["status"] for r in results]
     assert all(r["status"] == 429 for r in results[CAPACITY:])
     # one countdown, whichever gateway served the request
     assert [int(r["remaining"]) for r in allowed] == list(range(CAPACITY - 1, -1, -1))
-    assert len({r["served_by"] for r in allowed}) == 2, "both gateways should have admitted requests"
+    assert len({r["served_by"] for r in allowed}) == len(URLS), "every gateway should have admitted requests"
 
 
 def test_concurrent_requests_across_gateways_spend_each_token_once(client):
     key = fresh_bucket("ci-concurrent")
     with ThreadPoolExecutor(max_workers=6 * CAPACITY) as pool:
-        results = list(pool.map(lambda i: call(client, URLS[i % 2], key), range(6 * CAPACITY)))
+        results = list(pool.map(lambda i: call(client, URLS[i % len(URLS)], key), range(6 * CAPACITY)))
 
-    assert not [r for r in results if r["degraded"]], "a gateway could not reach Redis"
-    assert len({r["served_by"] for r in results}) == 2
+    check_one_policy(results)
+    assert len({r["served_by"] for r in results}) == len(URLS)
     # the Lua script runs atomically in Redis, so concurrent calls from different processes
     # can't both spend the last token
     assert sum(r["status"] == 200 for r in results) == CAPACITY

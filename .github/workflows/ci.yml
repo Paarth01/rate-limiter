@@ -49,10 +49,11 @@ jobs:
       - name: Start Redis, the backend and two gateways
         run: docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --build redis backend gateway-a gateway-b
 
-      - name: Wait for both gateways
+      - name: Wait for both gateways and the backend behind them
+        # a request through each gateway; no API key, so it uses an IP bucket the tests don't
         run: |
           for port in 8001 8002; do
-            for i in $(seq 1 60); do curl -sf "localhost:$port/health" && break; sleep 1; done
+            curl -sf --retry 60 --retry-delay 1 --retry-all-errors "localhost:$port/api/hello"
           done
 
       - name: Two gateways, one quota
@@ -60,6 +61,7 @@ jobs:
           GATEWAY_URLS: http://localhost:8001,http://localhost:8002
           REDIS_URL: redis://localhost:6379/0
           BUCKET_CAPACITY: "10"
+          REQUIRE_GATEWAYS: "1"   # fail, don't skip, if GATEWAY_URLS is missing or malformed
         run: pytest tests/integration -v
 
       - name: Container logs

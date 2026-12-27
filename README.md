@@ -116,7 +116,7 @@ The first ~20 requests return `200` with a falling `X-RateLimit-Remaining`, whic
 
 ```bash
 pip install -r requirements.txt
-pytest tests/ -v          # 23 unit tests; the 2 integration tests skip without running gateways
+pytest tests/ -v          # 23 unit tests; the 2 integration tests skip unless GATEWAY_URLS is set
 ```
 
 | Test file | What it covers |
@@ -126,15 +126,17 @@ pytest tests/ -v          # 23 unit tests; the 2 integration tests skip without 
 | `tests/test_identity.py` | API-key allowlist with IP fallback; the Nginx/Compose settings that make client IPs trustworthy |
 | `tests/test_proxy.py` | Upstream status, body and headers (including repeated `Set-Cookie`) reach the client |
 
-The unit tests use `fakeredis`, which runs the Lua script in-process: they prove the script logic, not that separate processes share one bucket. `tests/integration/test_shared_quota.py` checks that against two real gateways and one Redis, and CI runs it in the `shared-quota` job. The job starts Redis, the backend and `gateway-a`/`gateway-b` with [`docker-compose.ci.yml`](docker-compose.ci.yml), which publishes each gateway and sets a 10-token bucket that doesn't refill during the test. Then:
+The unit tests use `fakeredis`, which runs the Lua script in-process: they prove the script logic, not that separate processes share one bucket. `tests/integration/test_shared_quota.py` checks that against real gateways and one Redis, and CI runs it in the `shared-quota` job. The job starts Redis, the backend and `gateway-a`/`gateway-b` with [`docker-compose.ci.yml`](docker-compose.ci.yml), which publishes each gateway and sets a 10-token bucket that doesn't refill during the test. Then:
 
 - **Sequential:** 30 requests alternate between the two gateways. Exactly 10 succeed, and `X-RateLimit-Remaining` counts 9, 8, …, 0 whichever gateway answers.
 - **Concurrent:** 60 requests at once, half to each gateway. Exactly 10 succeed: the Lua script runs atomically in Redis, so two processes can't both spend the last token.
+- **Same policy:** every response reports the same `X-RateLimit-Limit`, and every `429` the same `Retry-After`, so the gateways agree on capacity and refill rate.
 
 With a bucket per gateway, 20 would succeed. Run against two local gateway processes sharing one Redis-compatible server (Memurai on Windows), both tests passed; with the second gateway on a different Redis database, both failed, with 20 requests getting through instead of 10. To run them yourself (the test resets its own two buckets):
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --build redis backend gateway-a gateway-b
+# once both gateways answer on :8001 and :8002
 GATEWAY_URLS=http://localhost:8001,http://localhost:8002 REDIS_URL=redis://localhost:6379/0 \
   pytest tests/integration -v
 ```
@@ -175,7 +177,7 @@ tests/
   locustfile.py          Load test
 nginx/nginx.conf    least_conn across three gateways
 docker-compose.yml  Redis + backend + 3 gateways + Nginx
-docker-compose.ci.yml   CI overrides: two gateways published, a small non-refilling bucket
+docker-compose.ci.yml   CI overrides: two gateways published, a small bucket refilling at 0.01/s
 .github/workflows/ci.yml   Unit tests, then the Docker build and the two-gateway job
 ```
 
