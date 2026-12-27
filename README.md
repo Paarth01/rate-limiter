@@ -130,7 +130,7 @@ The unit tests use `fakeredis`, which runs the Lua script in-process: they prove
 
 - **Sequential:** 30 requests alternate between the two gateways. Exactly 10 succeed, and `X-RateLimit-Remaining` counts 9, 8, …, 0 whichever gateway answers.
 - **Concurrent:** 60 requests at once, half to each gateway. Exactly 10 succeed: the Lua script runs atomically in Redis, so two processes can't both spend the last token.
-- **Same policy:** every response reports the same `X-RateLimit-Limit`, and every `429` the same `Retry-After`, so the gateways agree on capacity and refill rate.
+- **Same policy:** every response reports the same `X-RateLimit-Limit`, and every `429` the same positive `Retry-After`. That catches gateways set up with different capacities, or refill rates that round to a different `Retry-After`.
 
 With a bucket per gateway, 20 would succeed. Run against two local gateway processes sharing one Redis-compatible server (Memurai on Windows), both tests passed; with the second gateway on a different Redis database, both failed, with 20 requests getting through instead of 10. To run them yourself (the test resets its own two buckets):
 

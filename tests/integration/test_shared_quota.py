@@ -65,11 +65,14 @@ def call(client: httpx.Client, url: str, key: str) -> dict:
 
 
 def check_one_policy(results: list) -> None:
-    """Every gateway reached Redis and enforces the same capacity and refill rate."""
+    """Every gateway reached Redis, reports the same capacity, and sends the same Retry-After."""
     assert not [r for r in results if r["degraded"]], "a gateway could not reach Redis"
     assert {r["limit"] for r in results} == {str(CAPACITY)}, "gateways disagree on the capacity"
-    # Retry-After is derived from the refill rate (app/main.py)
-    assert len({r["retry_after"] for r in results if r["status"] == 429}) == 1, "gateways disagree on the refill rate"
+    retry_after = [r["retry_after"] for r in results if r["status"] == 429]
+    assert all(v and v.isdigit() and int(v) > 0 for v in retry_after), f"a 429 without a valid Retry-After: {retry_after}"
+    # Retry-After is ceil(1 / refill rate) (app/main.py), so this catches gateways whose rates
+    # round differently, not every difference in rate
+    assert len(set(retry_after)) == 1, "gateways send different Retry-After values"
 
 
 def test_gateways_count_down_one_bucket(client):
@@ -92,6 +95,8 @@ def test_concurrent_requests_across_gateways_spend_each_token_once(client):
         results = list(pool.map(lambda i: call(client, URLS[i % len(URLS)], key), range(6 * CAPACITY)))
 
     check_one_policy(results)
+    # every gateway took part (admitting or refusing); which one spends the tokens is a race,
+    # so admission by every gateway is checked in the sequential test instead
     assert len({r["served_by"] for r in results}) == len(URLS)
     # the Lua script runs atomically in Redis, so concurrent calls from different processes
     # can't both spend the last token
