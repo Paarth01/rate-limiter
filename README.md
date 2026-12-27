@@ -20,12 +20,12 @@ Every gateway replica is stateless and delegates the decision to Redis. The whol
 ## Key features
 
 - **Atomic token bucket in Lua:** refill, check and decrement in a single round trip, timed by Redis's own clock so every replica agrees, with a TTL so idle clients expire ([`app/rate_limiter.py`](app/rate_limiter.py)).
-- **Shared quota across replicas:** three FastAPI gateways behind Nginx (`least_conn`) hold no quota state of their own.
+- **Shared quota across replicas:** three FastAPI gateways behind Nginx (`least_conn`) hold no quota state of their own. CI starts two gateway containers against one Redis and checks they enforce a single quota.
 - **Graceful degradation:** a closed/open/half-open circuit breaker stops calling Redis after repeated failures and sends a single probe when the cooldown ends. `FAIL_OPEN` then chooses availability (let traffic through) or protection (reject).
 - **Standard client signalling:** `429` with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, plus `X-Served-By` to show which replica answered.
 - **Client identity that can't be gamed:** only allowlisted API keys (`API_KEYS`) get their own bucket; anything else is limited by the real client IP, which Nginx passes in a header clients can't spoof.
 - **Pooled upstream proxy:** surviving requests are forwarded to the backend over one reused `httpx.AsyncClient`, with the backend's status, body and headers. The gateway returns `502` if the backend is unreachable.
-- **Tests + CI:** 23 tests (limiter, resilience, client identity, proxy) run on every push to `main` and every pull request, followed by a Docker image build.
+- **Tests + CI:** 23 unit tests (limiter, resilience, client identity, proxy) and 2 integration tests against two running gateways run on every push to `main` and every pull request, along with a Docker image build.
 
 ## Tech stack
 
@@ -116,7 +116,7 @@ The first ~20 requests return `200` with a falling `X-RateLimit-Remaining`, whic
 
 ```bash
 pip install -r requirements.txt
-pytest tests/ -v          # 23 tests
+pytest tests/ -v          # 23 unit tests; the 2 integration tests skip without running gateways
 ```
 
 | Test file | What it covers |
@@ -126,8 +126,18 @@ pytest tests/ -v          # 23 tests
 | `tests/test_identity.py` | API-key allowlist with IP fallback; the Nginx/Compose settings that make client IPs trustworthy |
 | `tests/test_proxy.py` | Upstream status, body and headers (including repeated `Set-Cookie`) reach the client |
 
-> [!NOTE]
-> The tests use `fakeredis`, which runs the Lua script in-process. They prove the script logic is correct. They don't exercise three real processes sharing one Redis; the load test below does that.
+The unit tests use `fakeredis`, which runs the Lua script in-process: they prove the script logic, not that separate processes share one bucket. `tests/integration/test_shared_quota.py` checks that against two real gateways and one Redis, and CI runs it in the `shared-quota` job. The job starts Redis, the backend and `gateway-a`/`gateway-b` with [`docker-compose.ci.yml`](docker-compose.ci.yml), which publishes each gateway and sets a 10-token bucket that doesn't refill during the test. Then:
+
+- **Sequential:** 30 requests alternate between the two gateways. Exactly 10 succeed, and `X-RateLimit-Remaining` counts 9, 8, …, 0 whichever gateway answers.
+- **Concurrent:** 60 requests at once, half to each gateway. Exactly 10 succeed: the Lua script runs atomically in Redis, so two processes can't both spend the last token.
+
+With a bucket per gateway, 20 would succeed. Run against two local gateway processes sharing one Redis-compatible server (Memurai on Windows), both tests passed; with the second gateway on a different Redis database, both failed, with 20 requests getting through instead of 10. To run them yourself (the test resets its own two buckets):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --build redis backend gateway-a gateway-b
+GATEWAY_URLS=http://localhost:8001,http://localhost:8002 REDIS_URL=redis://localhost:6379/0 \
+  pytest tests/integration -v
+```
 
 ### Load test (full 3-replica stack, one machine)
 
@@ -161,10 +171,12 @@ tests/
   test_resilience.py     Circuit breaker and fail-open/closed behaviour
   test_identity.py       Client identity: API-key allowlist, proxy setup
   test_proxy.py          Upstream response forwarding
+  integration/test_shared_quota.py   Two running gateways, one Redis, one quota
   locustfile.py          Load test
 nginx/nginx.conf    least_conn across three gateways
 docker-compose.yml  Redis + backend + 3 gateways + Nginx
-.github/workflows/ci.yml   Tests, then Docker build
+docker-compose.ci.yml   CI overrides: two gateways published, a small non-refilling bucket
+.github/workflows/ci.yml   Unit tests, then the Docker build and the two-gateway job
 ```
 
 ## Technical implementation
@@ -192,7 +204,7 @@ These are known gaps in the current code, listed so a reviewer doesn't have to f
 - **Trusted-proxy setup:** `FORWARDED_ALLOW_IPS=*` is only safe because gateways are reachable solely through Nginx. Exposing a gateway port directly would let clients spoof their IP.
 - **Breaker state is per process:** each replica opens and probes independently.
 - **Load-test stall:** the 197 s maximum latency hasn't been investigated yet.
-- **Next steps:** a CI job that runs two gateways against one Redis and asserts the shared quota; per-route limits; Redis Sentinel or Cluster to remove the single point of failure.
+- **Next steps:** per-route limits; Redis Sentinel or Cluster to remove the single point of failure.
 
 ## License
 
