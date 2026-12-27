@@ -1,0 +1,22 @@
+# Overrides for CI's shared-quota job (tests/integration/test_shared_quota.py):
+#   docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --build redis backend gateway-a gateway-b
+# Two gateways are published on the host so the test can address each one directly, with a
+# small bucket that won't refill during the test. Loopback only: the gateways trust any
+# X-Forwarded-For (FORWARDED_ALLOW_IPS=*), which is safe in the normal stack only because
+# they are reachable solely through Nginx, which overwrites that header.
+services:
+  gateway-a:
+    ports:
+      - "127.0.0.1:8001:8000"
+    environment:
+      - BUCKET_CAPACITY=10
+      - REFILL_RATE_PER_SEC=0.01
+      - API_KEYS=ci-sequential,ci-concurrent
+
+  gateway-b:
+    ports:
+      - "127.0.0.1:8002:8000"
+    environment:
+      - BUCKET_CAPACITY=10
+      - REFILL_RATE_PER_SEC=0.01
+      - API_KEYS=ci-sequential,ci-concurrent

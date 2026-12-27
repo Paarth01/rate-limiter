@@ -30,3 +30,44 @@ jobs:
 
       - name: Build Docker image
         run: docker build -t rate-limiter-gateway .
+
+  shared-quota:
+    # Two gateway containers against one Redis: the unit tests use fakeredis in one process,
+    # so only this shows that replicas enforce one quota between them.
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Start Redis, the backend and two gateways
+        run: docker compose -f docker-compose.yml -f docker-compose.ci.yml up -d --build redis backend gateway-a gateway-b
+
+      - name: Wait for both gateways and the backend behind them
+        # a request through each gateway; no API key, so it uses an IP bucket the tests don't
+        run: |
+          for port in 8001 8002; do
+            curl -sf --retry 60 --retry-delay 1 --retry-all-errors "localhost:$port/api/hello"
+          done
+
+      - name: Two gateways, one quota
+        env:
+          GATEWAY_URLS: http://localhost:8001,http://localhost:8002
+          REDIS_URL: redis://localhost:6379/0
+          BUCKET_CAPACITY: "10"
+          REQUIRE_GATEWAYS: "1"   # fail, don't skip, if GATEWAY_URLS is missing or malformed
+        run: pytest tests/integration -v
+
+      - name: Container logs
+        if: failure()
+        run: docker compose -f docker-compose.yml -f docker-compose.ci.yml logs
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.ci.yml down -v
